@@ -1,0 +1,36 @@
+tt-hyperflow-h3-1p150
+Copyright 2026 Duy Cao (duycaoxyz)
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project is an independent single-card Tenstorrent Blackhole p150a runtime
+for HyperFlow H3 Flash and builds upon the open-source research, code, and
+specifications of the following upstream authors and projects:
+
+1. Video Rebirth — HyperFlow H3 Flash
+   - Code: https://github.com/Video-Rebirth/hyperflow-h3-flash (Apache-2.0)
+   - Weights: https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash
+   - Contributions used: HyperFlow H3 Flash compressed transformer design
+     (47/50 kept blocks, 102 SVD low-rank projections, two-time interval
+     conditioning with gate=0.25, and the distilled 4/6/8-step sigma grids).
+
+2. Tenstorrent USA, Inc. — tt-metal / tt_dit MiniMax-H3 Pipeline
+   - Code: https://github.com/tenstorrent/tt-metal/tree/main/models/tt_dit/pipelines/minimax_h3 (Apache-2.0)
+   - Contributions used: MiniMax-H3 packed-sequence layout, aspect-normalized
+     3D RoPE grid, channel-major audio packing, rectified-flow Euler scheduler
+     conventions, and interleaved 96/128 RoPE channel permutation.
+
+3. TrevSpacer — tt-minimax-h3-3p150
+   - Code: https://github.com/TrevSpacer/tt-minimax-h3-3p150 (Apache-2.0)
+   - Weights/Catalog: https://huggingface.co/TrevSpacer/minimax-h3_p150x3
+   - Contributions used: Blackhole P150 TTNN engineering patterns, L1/DRAM
+     tuning insights, and reference decoder/encoder workflows.
+
+4. MiniMax — MiniMax-H3
+   - Model: https://huggingface.co/MiniMaxAI/MiniMax-H3
+   - Companion VAEs/Text Encoders: https://huggingface.co/Comfy-Org/MiniMax-H3
+   - Contributions used: Base MiniMax-H3 joint video + 32 kHz stereo audio DiT
+     and VAE architectures.
+
+Model weights are NOT redistributed in this repository. Users must download
+weights directly from their upstream Hugging Face repositories and comply with
+each upstream model's license terms.

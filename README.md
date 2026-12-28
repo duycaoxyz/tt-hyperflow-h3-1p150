@@ -1,0 +1,124 @@
+# tt-hyperflow-h3-1p150
+
+Standalone **1× Tenstorrent Blackhole `p150a` (32 GB)** `ttnn` runtime for **[VideoRebirthAI/hyperflow-h3-flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash)** — generating joint **24 fps video + 32 kHz stereo audio** (`t2va`) on a single card without multi-chip meshes or weight densification.
+
+![15-second 1024x576 8-step joint video + audio clip rendered on 1x Blackhole p150a](assets/tokyo_15s_strip.jpg)
+
+*Frames 0, 90, 180, 270, and 359 of a continuous 15.04 s (`362` frames @ 24 fps, `1024×576`) + 32 kHz stereo audio clip denoised in 8 steps (`bfp8`) on a single Blackhole `p150a`.*
+
+---
+
+## Why this repo exists
+
+Existing MiniMax-H3 Tenstorrent ports target multi-card rigs (`2×`–`4×` P150 or Galaxy meshes) or expand HyperFlow H3 Flash's 102 SVD low-rank projections back into ~29B dense weights (`densify_lowrank`), which do not fit on a single 32 GB `p150a`.
+
+`tt-hyperflow-h3-1p150` keeps all **102 SVD low-rank projections factored** (`x @ down.T @ up.T`, zero-padded to multiples of `64` = 2 Blackhole Tensix tiles) and skips dropped blocks `[6, 21, 22]` (47/50 active blocks):
+
+| Profile | Attention weights | FFN weights | Est. 1× `p150a` weight DRAM | Free DRAM (32 GB card) |
+|---|---|---|---:|---:|
+| `bfp8` (recommended) | `BFP8_B` | `BFP8_B` | **14.53 GiB** | **~17.5 GiB** |
+| `bfp8_bfp4` | `BFP8_B` | `BFP4_B` (bookends `BFP8_B`) | **11.09 GiB** | **~20.9 GiB** |
+
+### Key implementation details
+
+- **Zero-densification low-rank linears:** Loads `fl2va_bf16` shards directly onto `p150a` DRAM block-by-block with minimal host RAM.
+- **On-device AdaLN gather:** Computes tiny `[num_slots * 3, 6, 5376]` modulation tables on host (`~384 KB`/block) and expands per-row modulations on-device with `ttnn.embedding`.
+- **Tile-aligned 96/128 interleaved RoPE:** Permutes `Q`/`K` weights and `norm_q`/`norm_k` once at load time so partial 96-dim 3D RoPE executes as a tile-aligned `[128, 128]` skew-symmetric rotation + pass-through.
+- **Official HyperFlow two-time conditioning:** `emb_t + 0.25 * (emb_r - emb_t)` with the exact distilled 4, 6, and 8-step sigma grids (`video_shift=12.0`, `audio_shift=3.0`, no CFG).
+- **Joint Video + 32 kHz Stereo Audio:** Packs text, channel-major stereo audio (`40 Hz`), and `(1, 2, 2)`-patched video into one sequence, matching `tt-metal`'s `packing.py` op-for-op.
+
+---
+
+## Measured silicon parity & timings (1× Blackhole `p150a`, `ttnn 0.84.0`)
+
+### Single-block parity vs PyTorch FP32 reference (`S=128`, real `fl2va_bf16` weights)
+
+| Block | Type | `bf16` PCC | `bfp8` PCC | `bfp8_bfp4` PCC |
+|---|---|---:|---:|---:|
+| Block 0 | Dense | `0.999909` | `0.999897` | `0.999428` |
+| Block 1 | SVD Low-Rank (64-padded) | `0.999465` | `0.999413` | `0.988077` |
+
+### End-to-end 47-block `13.7B` `bfp8` runs on 1× `p150a` (dense `HiFi2` SDPA)
+
+| Clip | Resolution | Steps | Packed `S` | Weight load | Warm s/step | Total denoise |
+|---|---|---:|---:|---:|---:|---:|
+| 3.04 s (`73` frames) | `896×512` | 6 | `10,240` | `38.6 s` | `46.5 s` | `286.5 s` (`4m46s`) |
+| 15.04 s (`362` frames) | `1024×576` | 8 | `63,488` | `14.2 s` | `284.2 s` | `2294.0 s` (`38m14s`) |
+
+*Note: Dense `HiFi2` SDPA scales quadratically with `S`. Integrating sparse FlashAttention-2 (e.g., from `TrevSpacer/tt-minimax-h3-3p150`) is the next optimization target to accelerate long `S > 30k` clips.*
+
+---
+
+## Quickstart
+
+### 1. Install
+
+Requires a Tenstorrent Blackhole `p150a` with `ttnn` (`0.84.0` tested), PyTorch, `safetensors`, `numpy`, and `ffmpeg`.
+
+```bash
+git clone https://github.com/duycaoxyz/tt-hyperflow-h3-1p150.git
+cd tt-hyperflow-h3-1p150
+pip install -e .
+```
+
+Run card-free unit tests:
+
+```bash
+pytest tests/test_unit.py -v
+```
+
+### 2. Download weights (from upstream Hugging Face repos)
+
+- **Transformer (`fl2va_bf16`, `27.4 GB`):** [VideoRebirthAI/hyperflow-h3-flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash) (`fl2va_bf16/`)
+- **Companion VAEs & text encoder:** [Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) (`minimax_h3_video_vae_fp16.safetensors`, `minimax_h3_audio_vae_fp32.safetensors`, and Qwen3-VL-32B text encoder)
+
+### 3. Run single-block silicon parity & 47-block generation
+
+```bash
+# Single-block parity check on p150a
+python scripts/parity_and_bench.py \
+  --model-dir /path/to/fl2va_bf16 \
+  --mode parity
+
+# Full 47-block joint video + stereo audio denoising on 1x p150a
+python scripts/parity_and_bench.py \
+  --model-dir /path/to/fl2va_bf16 \
+  --mode bench --profile bfp8 --steps 6 \
+  --height 512 --width 896 --frames 73 --seed 42 \
+  --prompt-embeds /path/to/prompt_embeds.pt \
+  --out-latents ./outputs/latents_av.pt
+```
+
+### 4. Prompt encoding & joint Video + 32 kHz Stereo Audio VAE decode
+
+`scripts/comfy_av_helper.py` bridges ComfyUI's native `MiniMaxH3VideoVAE`, `MiniMaxH3AudioVAE`, and `ComfyUI-GGUF-Loader` Qwen3-VL-32B text encoder to encode prompts and mux decoded video + 32 kHz stereo audio into `.mp4` via `ffmpeg`:
+
+```bash
+# Encode prompt -> [1, L, 5120]
+python scripts/comfy_av_helper.py encode \
+  --comfy-root /path/to/ComfyUI \
+  --text-encoder /path/to/qwen3vl_32b_minimax_h3.gguf \
+  --prompt "A chef slides a steaming ceramic bowl of ramen across a wooden counter; rain taps on the window." \
+  --out ./outputs/prompt.pt
+
+# Decode joint video + 32 kHz stereo audio latents -> MP4
+python scripts/comfy_av_helper.py decode \
+  --comfy-root /path/to/ComfyUI \
+  --video-vae /path/to/minimax_h3_video_vae_fp16.safetensors \
+  --audio-vae /path/to/minimax_h3_audio_vae_fp32.safetensors \
+  --latents ./outputs/latents_av.pt \
+  --out ./outputs/clip.mp4 --fps 24
+```
+
+---
+
+## Credits & Acknowledgements
+
+Full credit goes to the original authors and open-source teams whose models, math, and Blackhole engineering made this single-card port possible:
+
+- **[Video Rebirth](https://github.com/Video-Rebirth/hyperflow-h3-flash)** ([Hugging Face](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash)) — HyperFlow H3 Flash compressed 13.7B/13.9B architecture, 102 SVD low-rank projections, two-time interval conditioning, and distilled 4/6/8-step schedules.
+- **[Tenstorrent](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_dit/pipelines/minimax_h3)** (`tt-metal` / `tt_dit`) — MiniMax-H3 packed-sequence layout, 3D RoPE math, interleaved RoPE channel permutation, and rectified-flow scheduler conventions.
+- **[TrevSpacer](https://github.com/TrevSpacer/tt-minimax-h3-3p150)** ([Hugging Face](https://huggingface.co/TrevSpacer/minimax-h3_p150x3)) — Blackhole P150 `ttnn` optimization patterns, L1/DRAM architecture guidance, and multi-card MiniMax-H3 engineering notes.
+- **[MiniMax](https://huggingface.co/MiniMaxAI/MiniMax-H3)** & **[Comfy-Org](https://huggingface.co/Comfy-Org/MiniMax-H3)** — Base MiniMax-H3 joint audio-video DiT, Video VAE, and 32 kHz Stereo Audio VAE.
+
+See [NOTICE](NOTICE) and [LICENSE](LICENSE) for license and attribution details.

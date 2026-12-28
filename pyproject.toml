@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tt-hyperflow-h3-1p150"
+version = "0.1.0"
+description = "Standalone 1x Tenstorrent Blackhole p150a (32 GB) runtime for VideoRebirthAI/hyperflow-h3-flash"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch",
+    "safetensors",
+    "numpy",
+    "pillow",
+]
+
+[tool.setuptools.packages.find]
+include = ["hyperflow_h3*"]

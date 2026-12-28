@@ -136,18 +136,22 @@ def cmd_encode(args: argparse.Namespace) -> int:
     clip_name = os.path.basename(args.text_encoder)
     t0 = time.perf_counter()
     (clip,) = loader.load_clip(clip_name, type="minimax")
-    tokens = clip.tokenize(args.prompt)
-    cond = clip.encode_from_tokens_scheduled(tokens)
-    # cond is list of (tensor [1, L, 5120], meta_dict)
-    emb = cond[0][0].detach().float().cpu()
-    meta = cond[0][1] if len(cond[0]) > 1 else {}
-    tags = meta.get("minimax_token_tags", None)
-    if tags is not None:
-        tags = tags.detach().cpu()
-    out_path = Path(args.out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"prompt": args.prompt, "text_embeds": emb, "token_tags": tags}, out_path)
-    print(f"[encode] prompt encoded: shape={tuple(emb.shape)} in {time.perf_counter() - t0:.2f}s -> {out_path}")
+    pairs = list(zip(args.prompt, args.out))
+    if len(args.prompt) != len(args.out):
+        raise ValueError("Number of --prompt and --out arguments must match")
+    for prompt_text, out_str in pairs:
+        t1 = time.perf_counter()
+        tokens = clip.tokenize(prompt_text)
+        cond = clip.encode_from_tokens_scheduled(tokens)
+        emb = cond[0][0].detach().float().cpu()
+        meta = cond[0][1] if len(cond[0]) > 1 else {}
+        tags = meta.get("minimax_token_tags", None)
+        if tags is not None:
+            tags = tags.detach().cpu()
+        out_path = Path(out_str)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"prompt": prompt_text, "text_embeds": emb, "token_tags": tags}, out_path)
+        print(f"[encode] prompt encoded: shape={tuple(emb.shape)} in {time.perf_counter() - t1:.2f}s (total {time.perf_counter() - t0:.2f}s) -> {out_path}")
     return 0
 
 
@@ -155,8 +159,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     enc = sub.add_parser("encode")
-    enc.add_argument("--prompt", required=True)
-    enc.add_argument("--out", required=True)
+    enc.add_argument("--prompt", action="append", required=True)
+    enc.add_argument("--out", action="append", required=True)
     enc.add_argument("--comfy-root", default=DEFAULT_COMFY_ROOT)
     enc.add_argument("--custom-nodes", default=None)
     enc.add_argument("--text-encoder", default=DEFAULT_TEXT_ENC)

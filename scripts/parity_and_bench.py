@@ -132,65 +132,82 @@ def run_full_47_block_bench(
     prompt_embeds_path: str | None = None,
     out_latents_path: str = "./outputs/latents_av.pt",
     seed: int = 42,
+    attn_mode: str = "auto",
+    ff_chunk_tokens: int = 8192,
 ) -> dict:
-    print(f"Loading all 47 blocks ({profile}) onto 1x Blackhole p150a...")
-    engine = HyperFlowP150Engine(model_dir, device, profile=profile, ff_chunk_tokens=4096)
+    print(f"Loading all 47 blocks ({profile}, attn={attn_mode}, ff_chunk={ff_chunk_tokens}) onto 1x Blackhole p150a...")
+    engine = HyperFlowP150Engine(
+        model_dir,
+        device,
+        profile=profile,
+        ff_chunk_tokens=ff_chunk_tokens,
+        attn_mode=attn_mode,
+    )
     print(f"Loaded {len(engine.blocks)} blocks in {engine.load_seconds:.2f} s")
 
-    if prompt_embeds_path:
-        p_data = torch.load(prompt_embeds_path, map_location="cpu", weights_only=False)
-        t_emb = p_data["text_embeds"].float()
-        num_text = int(t_emb.shape[1])
-        print(f"Loaded real Qwen3-VL prompt embeddings: shape={tuple(t_emb.shape)}")
-    else:
-        num_text = 32
-        torch.manual_seed(seed)
-        t_emb = torch.randn(1, num_text, 5120) * 0.1
+    prompt_list = [p.strip() for p in prompt_embeds_path.split(",")] if prompt_embeds_path else [None]
+    out_list = [o.strip() for o in out_latents_path.split(",")]
+    if len(prompt_list) != len(out_list):
+        raise ValueError("Comma-separated --prompt-embeds and --out-latents must have the same count")
 
-    layout = build_t2va_layout(num_text_tokens=num_text, height=height, width=width, num_frames=num_frames)
-    print(f"Packed seq={layout.sequence_length} (padded={layout.padded_length}), V={layout.video_indices.numel()}, A={layout.audio_indices.numel()}")
+    all_res = []
+    for shot_idx, (p_path, o_path) in enumerate(zip(prompt_list, out_list)):
+        shot_seed = seed + shot_idx * 101
+        if p_path:
+            p_data = torch.load(p_path, map_location="cpu", weights_only=False)
+            t_emb = p_data["text_embeds"].float()
+            num_text = int(t_emb.shape[1])
+            print(f"[shot {shot_idx+1}/{len(prompt_list)}] Loaded Qwen3-VL prompt: shape={tuple(t_emb.shape)}", flush=True)
+        else:
+            num_text = 32
+            torch.manual_seed(shot_seed)
+            t_emb = torch.randn(1, num_text, 5120) * 0.1
 
-    gen = torch.Generator().manual_seed(seed)
-    v_lat = torch.randn((1, 24, layout.num_latent_frames, layout.latent_h, layout.latent_w), generator=gen)
-    a_lat = torch.randn((1, layout.audio_indices.numel(), 32), generator=gen)
+        layout = build_t2va_layout(num_text_tokens=num_text, height=height, width=width, num_frames=num_frames)
+        print(f"[shot {shot_idx+1}/{len(prompt_list)}] Packed seq={layout.sequence_length} (padded={layout.padded_length}), V={layout.video_indices.numel()}, A={layout.audio_indices.numel()}", flush=True)
 
-    v_sched = MiniMaxH3Scheduler(VIDEO_SHIFT)
-    a_sched = MiniMaxH3Scheduler(AUDIO_SHIFT)
-    v_sched.set_flash_steps(steps)
-    a_sched.set_flash_steps(steps)
+        gen = torch.Generator().manual_seed(shot_seed)
+        v_lat = torch.randn((1, 24, layout.num_latent_frames, layout.latent_h, layout.latent_w), generator=gen)
+        a_lat = torch.randn((1, layout.audio_indices.numel(), 32), generator=gen)
 
-    step_times: list[float] = []
-    for i in range(steps):
-        # 2 slots for t2va: slot 0 = video (+ text), slot 1 = audio
-        ts = torch.tensor([v_sched.timesteps[i].item(), a_sched.timesteps[i].item()], dtype=torch.float32)
-        ep = torch.tensor([v_sched.endpoints[i].item(), a_sched.endpoints[i].item()], dtype=torch.float32)
-        v_tok = patchify_video(v_lat)
-        t0 = time.perf_counter()
-        v_pred, a_pred = engine.forward(v_tok, a_lat, t_emb, layout, ts, ep)
-        ttnn.synchronize_device(device)
-        dt = time.perf_counter() - t0
-        step_times.append(round(dt, 3))
-        v_lat = v_sched.step(unpatchify_video(v_pred, layout.num_latent_frames, layout.latent_h, layout.latent_w), i, v_lat)
-        a_lat = a_sched.step(a_pred, i, a_lat)
-        print(f"  step {i+1}/{steps}: {dt:.3f} s  v_std={v_lat.std().item():.4f}  a_std={a_lat.std().item():.4f}", flush=True)
+        v_sched = MiniMaxH3Scheduler(VIDEO_SHIFT)
+        a_sched = MiniMaxH3Scheduler(AUDIO_SHIFT)
+        v_sched.set_flash_steps(steps)
+        a_sched.set_flash_steps(steps)
 
-    out_path = Path(out_latents_path)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"video_latents": v_lat, "audio_latents": a_lat, "step_times": step_times}, out_path)
+        step_times: list[float] = []
+        for i in range(steps):
+            ts = torch.tensor([v_sched.timesteps[i].item(), a_sched.timesteps[i].item()], dtype=torch.float32)
+            ep = torch.tensor([v_sched.endpoints[i].item(), a_sched.endpoints[i].item()], dtype=torch.float32)
+            v_tok = patchify_video(v_lat)
+            t0 = time.perf_counter()
+            v_pred, a_pred = engine.forward(v_tok, a_lat, t_emb, layout, ts, ep)
+            ttnn.synchronize_device(device)
+            dt = time.perf_counter() - t0
+            step_times.append(round(dt, 3))
+            v_lat = v_sched.step(unpatchify_video(v_pred, layout.num_latent_frames, layout.latent_h, layout.latent_w), i, v_lat)
+            a_lat = a_sched.step(a_pred, i, a_lat)
+            print(f"  [shot {shot_idx+1}] step {i+1}/{steps}: {dt:.3f} s  v_std={v_lat.std().item():.4f}  a_std={a_lat.std().item():.4f}", flush=True)
+
+        out_path = Path(o_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save({"video_latents": v_lat, "audio_latents": a_lat, "step_times": step_times}, out_path)
+        res = {
+            "shot": shot_idx + 1,
+            "profile": profile,
+            "blocks": len(engine.blocks),
+            "load_s": round(engine.load_seconds, 2),
+            "seq_padded": layout.padded_length,
+            "steps": steps,
+            "step_times_s": step_times,
+            "total_denoise_s": round(sum(step_times), 3),
+            "latents_path": str(out_path),
+        }
+        print(json.dumps(res), flush=True)
+        all_res.append(res)
+
     engine.deallocate()
-
-    res = {
-        "profile": profile,
-        "blocks": len(engine.blocks),
-        "load_s": round(engine.load_seconds, 2),
-        "seq_padded": layout.padded_length,
-        "steps": steps,
-        "step_times_s": step_times,
-        "total_denoise_s": round(sum(step_times), 3),
-        "latents_path": str(out_path),
-    }
-    print(json.dumps(res))
-    return res
+    return all_res[-1]
 
 
 def main() -> int:
@@ -205,10 +222,16 @@ def main() -> int:
     ap.add_argument("--prompt-embeds", default=None)
     ap.add_argument("--out-latents", default="./outputs/latents_av.pt")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--attn-mode", choices=["auto", "dense", "sparse"], default="auto")
+    ap.add_argument("--ff-chunk-tokens", type=int, default=8192)
     args = ap.parse_args()
 
     model_dir = Path(args.model_dir)
-    device = ttnn.open_device(device_id=0, l1_small_size=16384)
+    use_mesh = args.attn_mode in ("auto", "sparse") and hasattr(ttnn, "open_mesh_device")
+    if use_mesh:
+        device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), l1_small_size=65536)
+    else:
+        device = ttnn.open_device(device_id=0, l1_small_size=65536)
     try:
         if args.mode in ("parity", "all"):
             print("=== SINGLE-BLOCK SILICON PARITY (Block 0 dense, Block 1 SVD low-rank) ===")
@@ -221,10 +244,13 @@ def main() -> int:
                 device, model_dir, profile=args.profile, steps=args.steps,
                 height=args.height, width=args.width, num_frames=args.frames,
                 prompt_embeds_path=args.prompt_embeds, out_latents_path=args.out_latents,
-                seed=args.seed,
+                seed=args.seed, attn_mode=args.attn_mode, ff_chunk_tokens=args.ff_chunk_tokens,
             )
     finally:
-        ttnn.close_device(device)
+        if use_mesh:
+            ttnn.close_mesh_device(device)
+        else:
+            ttnn.close_device(device)
     return 0
 
 

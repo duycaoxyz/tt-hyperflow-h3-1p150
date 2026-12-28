@@ -153,9 +153,39 @@ def test_tiny_block_forward_dense_and_lowrank() -> None:
     print(f"Low-rank 64-padding invariance verified: max diff = {diff:.2e}")
 
 
+def test_sparse_route_plan_and_policy() -> None:
+    from hyperflow_h3.bh_kernels import adaptive_k_min_for_plan, sparse_sdpa_geometry
+    from hyperflow_h3.tt_dit import build_t2va_route_plan, should_use_sparse_step
+
+    # Hybrid dense-early / sparse-late policy
+    assert not should_use_sparse_step(10240, 0.5, "auto")
+    assert should_use_sparse_step(37632, 0.9, "auto")
+    assert not should_use_sparse_step(63488, 0.95, "auto")
+    assert should_use_sparse_step(63488, 0.70, "auto")
+    assert not should_use_sparse_step(63488, 0.20, "dense")
+    assert should_use_sparse_step(10240, 0.95, "sparse")
+
+    for name, (h, w, f) in (
+        ("896x512x73f", (512, 896, 73)),
+        ("1344x768x124f", (768, 1344, 124)),
+        ("1024x576x362f", (576, 1024, 362)),
+    ):
+        layout = build_t2va_layout(num_text_tokens=64, height=h, width=w, num_frames=f)
+        plan = build_t2va_route_plan(layout)
+        assert plan["audio_q_range"] is not None, f"missing dense audio_q_range for {name}"
+        k_early, k_mid = int(plan["k_early"]), int(plan["k_mid"])
+        assert 1 <= k_mid <= k_early <= int(plan["n_k"])
+        k_min = adaptive_k_min_for_plan(plan, k_mid)
+        assert 1 <= k_min <= k_mid
+        geom = sparse_sdpa_geometry(layout.sequence_length, layout.padded_length, k_mid)
+        assert geom["q_num_chunks"] > 0 and geom["k_num_super"] > 0
+        print(f"Sparse plan {name}: S={layout.padded_length}, n_k={plan['n_k']}, k_early={k_early}, k_mid={k_mid}, k_min={k_min}, audio_q={plan['audio_q_range']}")
+
+
 if __name__ == "__main__":
     test_config_and_memory_budget()
     test_scheduler_and_two_time()
     test_packing_and_rope_interleaved_equivalence()
     test_tiny_block_forward_dense_and_lowrank()
+    test_sparse_route_plan_and_policy()
     print("ALL UNIT TESTS PASSED")

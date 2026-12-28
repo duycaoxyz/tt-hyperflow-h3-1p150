@@ -19,6 +19,57 @@ from .config import HyperFlowFlashConfig, RANK_MULTIPLE, pad_to_multiple
 from .packing import PackedSequenceLayout, compute_3d_rope, prepare_interleaved_rope_tables, rope_channel_permutation
 from .reference_torch import FlashTimeEmbeddingRef
 
+# Sparse attention thresholds (from TrevSpacer/tt-minimax-h3-3p150 Blackhole silicon laws)
+SPARSE_MIN_SEQ_LEN = 16384
+SPARSE_DENSE_EARLY_MIN_S = 56000
+SPARSE_DENSE_EARLY_SIGMA = 0.80
+
+
+def build_t2va_route_plan(layout: PackedSequenceLayout, *, k_override: int | None = None) -> dict[str, Any]:
+    """Build TrevSpacer multi-ref sparse route plan for t2va [text | audio | video] with dense audio Q-chunks."""
+    from .bh_kernels import build_multiref_route_plan
+
+    ref_meta: list[dict[str, Any]] = []
+    if layout.text_indices.numel() > 0:
+        ref_meta.append({
+            "start": int(layout.text_indices[0].item()),
+            "end": int(layout.text_indices[-1].item()) + 1,
+            "role": "text",
+        })
+    if layout.audio_indices.numel() > 0:
+        ref_meta.append({
+            "start": int(layout.audio_indices[0].item()),
+            "end": int(layout.audio_indices[-1].item()) + 1,
+            "role": "audio",
+        })
+    if layout.video_indices.numel() > 0:
+        ref_meta.append({
+            "start": int(layout.video_indices[0].item()),
+            "end": int(layout.video_indices[-1].item()) + 1,
+            "role": "video",
+            "latent_t": int(layout.num_latent_frames),
+        })
+    return build_multiref_route_plan(
+        s_logical=int(layout.sequence_length),
+        s_tensor=int(layout.padded_length),
+        ref_meta=ref_meta,
+        k_override=k_override,
+    )
+
+
+def should_use_sparse_step(seq_len: int, sigma_v: float, attn_mode: str = "auto") -> bool:
+    """Decide whether middle DiT blocks use Adaptive-K Sparse HiFi2 FlashAttention-2 on this step."""
+    if attn_mode == "dense":
+        return False
+    if attn_mode == "sparse":
+        return seq_len >= 1024
+    # auto: dense on short clips (<16k); hybrid dense-early (sigma >= 0.80) -> sparse-late on >=56k
+    if seq_len < SPARSE_MIN_SEQ_LEN:
+        return False
+    if seq_len >= SPARSE_DENSE_EARLY_MIN_S and sigma_v >= SPARSE_DENSE_EARLY_SIGMA:
+        return False
+    return True
+
 
 def make_interleaved_rot_matrix(head_dim: int = 128, rotary_dim: int = 96) -> torch.Tensor:
     """[1, 1, head_dim, head_dim] skew-symmetric matrix R where (x @ R)[2i] = -x[2i+1], (x @ R)[2i+1] = +x[2i]."""
@@ -201,6 +252,9 @@ class TTBlock:
         mm_cfg: Any,
         sdpa_cfg: Any,
         sdpa_prog_cfg: Any,
+        *,
+        rmsnorm_cfg: Any = None,
+        sparse_ctx: dict[str, Any] | None = None,
     ) -> ttnn.Tensor:
         seq_len = hidden.shape[2]
         n_heads = self.cfg.num_attention_heads
@@ -212,7 +266,8 @@ class TTBlock:
         )
 
         # 1. Pre-norm + AdaLN modulation
-        h = ttnn.rms_norm(hidden, epsilon=self.cfg.norm_eps, weight=self.norm1_w)
+        norm_kw = {"compute_kernel_config": rmsnorm_cfg} if rmsnorm_cfg is not None else {}
+        h = ttnn.rms_norm(hidden, epsilon=self.cfg.norm_eps, weight=self.norm1_w, **norm_kw)
         h_scaled = ttnn.mul(h, scale_msa_p1)
         ttnn.deallocate(h)
         ttnn.deallocate(scale_msa_p1)
@@ -234,7 +289,7 @@ class TTBlock:
         ttnn.deallocate(v_flat)
 
         # 3. Per-head QK RMSNorm + 96/128 interleaved RoPE via [128, 128] skew matrix
-        q_norm = ttnn.rms_norm(q, epsilon=self.cfg.qk_norm_eps, weight=self.norm_q_w)
+        q_norm = ttnn.rms_norm(q, epsilon=self.cfg.qk_norm_eps, weight=self.norm_q_w, **norm_kw)
         ttnn.deallocate(q)
         q_rot = ttnn.matmul(q_norm, rot_mat_tt, compute_kernel_config=mm_cfg)
         q_c = ttnn.mul(q_norm, cos_tt)
@@ -245,7 +300,7 @@ class TTBlock:
         ttnn.deallocate(q_c)
         ttnn.deallocate(q_s)
 
-        k_norm = ttnn.rms_norm(k, epsilon=self.cfg.qk_norm_eps, weight=self.norm_k_w)
+        k_norm = ttnn.rms_norm(k, epsilon=self.cfg.qk_norm_eps, weight=self.norm_k_w, **norm_kw)
         ttnn.deallocate(k)
         k_rot = ttnn.matmul(k_norm, rot_mat_tt, compute_kernel_config=mm_cfg)
         k_c = ttnn.mul(k_norm, cos_tt)
@@ -256,20 +311,43 @@ class TTBlock:
         ttnn.deallocate(k_c)
         ttnn.deallocate(k_s)
 
-        # 4. FlashAttention-2 SDPA on Blackhole Tensix
-        attn_4d = ttnn.transformer.scaled_dot_product_attention(
-            q_rope,
-            k_rope,
-            v,
-            is_causal=False,
-            program_config=sdpa_prog_cfg,
-            compute_kernel_config=sdpa_cfg,
-        )
-        ttnn.deallocate(q_rope)
-        ttnn.deallocate(k_rope)
-        ttnn.deallocate(v)
+        # 4. FlashAttention-2 SDPA (Adaptive-K Sparse generic_op or Dense HiFi2)
+        if sparse_ctx is not None:
+            bh_k = sparse_ctx["bh_kernels"]
+            q_sp = ttnn.typecast(q_rope, ttnn.bfloat8_b)
+            k_sp = ttnn.typecast(k_rope, ttnn.bfloat8_b)
+            v_sp = ttnn.typecast(v, ttnn.bfloat8_b)
+            ttnn.deallocate(q_rope)
+            ttnn.deallocate(k_rope)
+            ttnn.deallocate(v)
+            attn_4d = bh_k.route_and_sparse_sdpa(
+                q_sp,
+                k_sp,
+                v_sp,
+                s_logical=sparse_ctx["s_logical"],
+                k_active=sparse_ctx["k_active"],
+                ck_lofi=sparse_ctx["ck_lofi"],
+                plan=sparse_ctx["plan"],
+                adaptive_k_min=sparse_ctx["adaptive_k_min"],
+                adaptive_delta_raw=sparse_ctx["adaptive_delta_raw"],
+            )
+            ttnn.deallocate(q_sp)
+            ttnn.deallocate(k_sp)
+            ttnn.deallocate(v_sp)
+        else:
+            attn_4d = ttnn.transformer.scaled_dot_product_attention(
+                q_rope,
+                k_rope,
+                v,
+                is_causal=False,
+                program_config=sdpa_prog_cfg,
+                compute_kernel_config=sdpa_cfg,
+            )
+            ttnn.deallocate(q_rope)
+            ttnn.deallocate(k_rope)
+            ttnn.deallocate(v)
 
-        attn_2d = ttnn.reshape(ttnn.transpose(attn_4d, 1, 2), (1, 1, seq_len, n_heads * head_dim))
+        attn_2d = ttnn.transformer.concatenate_heads(attn_4d)
         ttnn.deallocate(attn_4d)
         attn_proj = self.to_out(attn_2d, mm_cfg)
         ttnn.deallocate(attn_2d)
@@ -282,7 +360,7 @@ class TTBlock:
         ttnn.deallocate(gated_attn)
 
         # 5. Pre-norm 2 + AdaLN + chunked SwiGLU FFN
-        n2 = ttnn.rms_norm(hidden_mid, epsilon=self.cfg.norm_eps, weight=self.norm2_w)
+        n2 = ttnn.rms_norm(hidden_mid, epsilon=self.cfg.norm_eps, weight=self.norm2_w, **norm_kw)
         n2_s = ttnn.mul(n2, scale_mlp_p1)
         ttnn.deallocate(n2)
         ttnn.deallocate(scale_mlp_p1)
@@ -344,12 +422,14 @@ class HyperFlowP150Engine:
         device: ttnn.Device,
         *,
         profile: str = "bfp8_bfp4",
-        ff_chunk_tokens: int = 4096,
+        ff_chunk_tokens: int = 8192,
+        attn_mode: str = "auto",
         max_blocks: int | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
         self.device = device
         self.profile = profile
+        self.attn_mode = attn_mode
         self.cfg = HyperFlowFlashConfig.from_json(self.model_dir / "config.json")
         self.ff_chunk_tokens = ff_chunk_tokens
 
@@ -358,6 +438,20 @@ class HyperFlowP150Engine:
             math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.rmsnorm_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self.mm_lofi_cfg = ttnn.init_device_compute_kernel_config(
+            device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=True,
+            fp32_dest_acc_en=False,
             packer_l1_acc=True,
         )
         self.sdpa_cfg = ttnn.init_device_compute_kernel_config(
@@ -381,6 +475,18 @@ class HyperFlowP150Engine:
             device=device,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+
+        self.bh_kernels: Any = None
+        if self.attn_mode in ("auto", "sparse") and hasattr(device, "shape"):
+            from .bh_kernels import H3BlackholeKernels
+
+            self.bh_kernels = H3BlackholeKernels(device, self.cfg.hidden_size, eps=self.cfg.norm_eps)
+
+        self._layout_cache_key: tuple[Any, ...] | None = None
+        self._cos_tt: ttnn.Tensor | None = None
+        self._sin_tt: ttnn.Tensor | None = None
+        self._adaln_idx_tt: ttnn.Tensor | None = None
+        self._route_plan: dict[str, Any] | None = None
 
         self.blocks: list[TTBlock] = []
         self.time_embedder: FlashTimeEmbeddingRef | None = None
@@ -468,6 +574,55 @@ class HyperFlowP150Engine:
             h = h + F.linear(up * F.silu(gate), self.non_block_cpu[p + "ff.net.2.weight"].float())
         return h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.cfg.final_norm_eps) * self.non_block_cpu["token_refiner.final_norm.weight"].float()
 
+    def _clear_layout_cache(self) -> None:
+        for attr in ("_cos_tt", "_sin_tt", "_adaln_idx_tt"):
+            t = getattr(self, attr, None)
+            if t is not None:
+                ttnn.deallocate(t)
+                setattr(self, attr, None)
+        self._layout_cache_key = None
+        self._route_plan = None
+
+    def _ensure_layout_cache(self, layout: PackedSequenceLayout) -> None:
+        key = (
+            layout.sequence_length,
+            layout.padded_length,
+            int(layout.text_indices.numel()),
+            int(layout.audio_indices.numel()),
+            layout.num_latent_frames,
+            layout.latent_h,
+            layout.latent_w,
+        )
+        if self._layout_cache_key == key and self._cos_tt is not None:
+            return
+        self._clear_layout_cache()
+        cos_hs, sin_hs = compute_3d_rope(layout.position_ids, self.cfg.rope_freq_dim, self.cfg.rope_theta)
+        cos_i, sin_i = prepare_interleaved_rope_tables(cos_hs, sin_hs, self.cfg.attention_head_dim)
+        self._cos_tt = ttnn.from_torch(
+            cos_i.to(torch.bfloat16).reshape(1, 1, layout.padded_length, -1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._sin_tt = ttnn.from_torch(
+            sin_i.to(torch.bfloat16).reshape(1, 1, layout.padded_length, -1),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        self._adaln_idx_tt = ttnn.from_torch(
+            layout.adaln_indices.to(torch.int32).reshape(1, layout.padded_length),
+            dtype=ttnn.uint32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=self.device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+        if self.bh_kernels is not None:
+            self._route_plan = build_t2va_route_plan(layout)
+        self._layout_cache_key = key
+
     @torch.no_grad()
     def forward(
         self,
@@ -475,8 +630,8 @@ class HyperFlowP150Engine:
         audio_tokens: torch.Tensor,   # [1, A*2, 32]
         text_tokens: torch.Tensor,    # [1, L, 5120]
         layout: PackedSequenceLayout,
-        timestep: torch.Tensor,       # [3] (video_t, audio_t, 1.0)
-        endpoint: torch.Tensor,       # [3] (video_r, audio_r, 1.0)
+        timestep: torch.Tensor,       # [2] (video_t, audio_t)
+        endpoint: torch.Tensor,       # [2] (video_r, audio_r)
     ) -> tuple[torch.Tensor, torch.Tensor]:
         assert self.time_embedder is not None
         # Input projections on CPU (tiny, <20 ms)
@@ -490,29 +645,72 @@ class HyperFlowP150Engine:
         packed[:, layout.audio_indices] = a_emb.to(torch.bfloat16)
         packed[:, layout.video_indices] = v_emb.to(torch.bfloat16)
 
-        cos_hs, sin_hs = compute_3d_rope(layout.position_ids, self.cfg.rope_freq_dim, self.cfg.rope_theta)
-        cos_i, sin_i = prepare_interleaved_rope_tables(cos_hs, sin_hs, self.cfg.attention_head_dim)
-        cos_tt = ttnn.from_torch(cos_i.to(torch.bfloat16).reshape(1, 1, layout.padded_length, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        sin_tt = ttnn.from_torch(sin_i.to(torch.bfloat16).reshape(1, 1, layout.padded_length, -1), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        self._ensure_layout_cache(layout)
+        assert self._cos_tt is not None and self._sin_tt is not None and self._adaln_idx_tt is not None
 
         temb = self.time_embedder(timestep, endpoint)
-        adaln_idx_tt = ttnn.from_torch(
-            layout.adaln_indices.to(torch.int32).reshape(1, layout.padded_length),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.device,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        )
         hidden = ttnn.from_torch(packed.unsqueeze(0), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
+        sigma_v = float(timestep[0].item())
+        use_sparse_step = (
+            self.bh_kernels is not None
+            and self._route_plan is not None
+            and should_use_sparse_step(layout.padded_length, sigma_v, self.attn_mode)
+        )
+        sparse_ctx_early: dict[str, Any] | None = None
+        sparse_ctx_mid: dict[str, Any] | None = None
+        if use_sparse_step:
+            from .bh_kernels import adaptive_delta_logit_for_plan, adaptive_k_min_for_plan
+
+            plan = self._route_plan
+            assert plan is not None
+            k_early = int(plan["k_early"])
+            k_mid = int(plan["k_mid"])
+            delta_raw = float(adaptive_delta_logit_for_plan(plan)) * (self.cfg.attention_head_dim ** 0.5)
+            sparse_ctx_early = {
+                "bh_kernels": self.bh_kernels,
+                "s_logical": int(layout.sequence_length),
+                "k_active": k_early,
+                "ck_lofi": self.mm_lofi_cfg,
+                "plan": plan,
+                "adaptive_k_min": int(adaptive_k_min_for_plan(plan, k_early)),
+                "adaptive_delta_raw": delta_raw,
+            }
+            sparse_ctx_mid = {
+                "bh_kernels": self.bh_kernels,
+                "s_logical": int(layout.sequence_length),
+                "k_active": k_mid,
+                "ck_lofi": self.mm_lofi_cfg,
+                "plan": plan,
+                "adaptive_k_min": int(adaptive_k_min_for_plan(plan, k_mid)),
+                "adaptive_delta_raw": delta_raw,
+            }
+
+        # Bookends: blocks[0,1,-2,-1] keep HiFi2 matmuls; outer bookends [0,-1] ALWAYS stay 100% dense SDPA
+        mm_bookends = {self.cfg.kept_blocks[0], self.cfg.kept_blocks[1], self.cfg.kept_blocks[-2], self.cfg.kept_blocks[-1]}
+        sdpa_bookends = {self.cfg.kept_blocks[0], self.cfg.kept_blocks[-1]}
+        early_sparse_cutoff = self.cfg.kept_blocks[min(5, len(self.cfg.kept_blocks) - 1)]
+
         for blk in self.blocks:
-            nxt = blk.forward(hidden, temb, adaln_idx_tt, cos_tt, sin_tt, self.rot_mat_tt, self.mm_cfg, self.sdpa_cfg, self.sdpa_prog_cfg)
+            blk_mm_cfg = self.mm_cfg if (self.profile == "bf16" or blk.block_idx in mm_bookends) else self.mm_lofi_cfg
+            blk_sparse = None
+            if use_sparse_step and blk.block_idx not in sdpa_bookends:
+                blk_sparse = sparse_ctx_early if blk.block_idx <= early_sparse_cutoff else sparse_ctx_mid
+            nxt = blk.forward(
+                hidden,
+                temb,
+                self._adaln_idx_tt,
+                self._cos_tt,
+                self._sin_tt,
+                self.rot_mat_tt,
+                blk_mm_cfg,
+                self.sdpa_cfg,
+                self.sdpa_prog_cfg,
+                rmsnorm_cfg=self.rmsnorm_cfg,
+                sparse_ctx=blk_sparse,
+            )
             ttnn.deallocate(hidden)
             hidden = nxt
-
-        ttnn.deallocate(adaln_idx_tt)
-        ttnn.deallocate(cos_tt)
-        ttnn.deallocate(sin_tt)
 
         # Output norm + heads on CPU (16 ms)
         out_cpu = ttnn.to_torch(hidden).reshape(1, layout.padded_length, self.cfg.hidden_size).float()
@@ -530,6 +728,10 @@ class HyperFlowP150Engine:
         return v_out, a_out
 
     def deallocate(self) -> None:
+        self._clear_layout_cache()
+        if self.bh_kernels is not None:
+            self.bh_kernels.close()
+            self.bh_kernels = None
         for blk in self.blocks:
             blk.deallocate()
         ttnn.deallocate(self.rot_mat_tt)

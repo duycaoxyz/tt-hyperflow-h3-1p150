@@ -22,8 +22,11 @@ specifications of the following upstream authors and projects:
 3. TrevSpacer — tt-minimax-h3-3p150
    - Code: https://github.com/TrevSpacer/tt-minimax-h3-3p150 (Apache-2.0)
    - Weights/Catalog: https://huggingface.co/TrevSpacer/minimax-h3_p150x3
-   - Contributions used: Blackhole P150 TTNN engineering patterns, L1/DRAM
-     tuning insights, and reference decoder/encoder workflows.
+   - Contributions used: Vendored `hyperflow_h3/bh_kernels.py` (from
+     `tt_minimax_h3/h3_bh_kernels.py`, Apache-2.0) providing JIT Blackhole C++
+     `ttnn.generic_op` Adaptive-K Sparse HiFi2 FlashAttention-2, on-device
+     RISC-V min-heap routing, dense audio Q-chunk routing, and Blackhole P150
+     L1/DRAM silicon engineering laws.
 
 4. MiniMax — MiniMax-H3
    - Model: https://huggingface.co/MiniMaxAI/MiniMax-H3

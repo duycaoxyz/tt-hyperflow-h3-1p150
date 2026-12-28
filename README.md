@@ -2,6 +2,10 @@
 
 Standalone **1× Tenstorrent Blackhole `p150a` (32 GB)** `ttnn` runtime for **[VideoRebirthAI/hyperflow-h3-flash](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash)** — generating joint **24 fps video + 32 kHz stereo audio** (`t2va`) on a single card without multi-chip meshes or weight densification.
 
+![Native 1344x768 6-step joint video + audio clip rendered on 1x Blackhole p150a](assets/v2_1344x768_5s_strip.jpg)
+
+*Frames 0, 30, 60, 90, and 120 of a native `1344×768` (`124` frames @ 24 fps, `5.17 s`) + 32 kHz stereo audio clip denoised in 6 steps (`bfp8`, Adaptive-K Sparse `HiFi2` FlashAttention-2) on a single Blackhole `p150a` (`28.25 s/step` warm).*
+
 ![15-second 1024x576 8-step joint video + audio clip rendered on 1x Blackhole p150a](assets/tokyo_15s_strip.jpg)
 
 *Frames 0, 90, 180, 270, and 359 of a continuous 15.04 s (`362` frames @ 24 fps, `1024×576`) + 32 kHz stereo audio clip denoised in 8 steps (`bfp8`) on a single Blackhole `p150a`.*
@@ -21,7 +25,9 @@ Existing MiniMax-H3 Tenstorrent ports target multi-card rigs (`2×`–`4×` P150
 
 ### Key implementation details
 
+- **Adaptive-K Sparse `HiFi2` FlashAttention-2 (`--attn-mode auto|sparse|dense`):** Integrates TrevSpacer's Apache-2.0 JIT Blackhole C++ `ttnn.generic_op` sparse SDPA + on-device RISC-V `O(N log K)` min-heap router (`hyperflow_h3/bh_kernels.py`, patched for `ttnn 0.84.0`). Keeps outer bookend blocks (`0` and `49`) and target audio Q-chunks (`H3_SPARSE_DENSE_AUDIO_Q=1`) 100% dense, and uses hybrid dense-early (`sigma >= 0.80`) to sparse-late routing for `S >= 56,000`.
 - **Zero-densification low-rank linears:** Loads `fl2va_bf16` shards directly onto `p150a` DRAM block-by-block with minimal host RAM.
+- **Cached RoPE / AdaLN & `concatenate_heads`:** Caches `cos_tt`, `sin_tt`, `adaln_idx_tt`, and sparse route plans across all denoising steps, uses `HiFi2` RMSNorm, and replaces `transpose + reshape` with `ttnn.transformer.concatenate_heads` to avoid `BFP8_B` transpose buffer expansion.
 - **On-device AdaLN gather:** Computes tiny `[num_slots * 3, 6, 5376]` modulation tables on host (`~384 KB`/block) and expands per-row modulations on-device with `ttnn.embedding`.
 - **Tile-aligned 96/128 interleaved RoPE:** Permutes `Q`/`K` weights and `norm_q`/`norm_k` once at load time so partial 96-dim 3D RoPE executes as a tile-aligned `[128, 128]` skew-symmetric rotation + pass-through.
 - **Official HyperFlow two-time conditioning:** `emb_t + 0.25 * (emb_r - emb_t)` with the exact distilled 4, 6, and 8-step sigma grids (`video_shift=12.0`, `audio_shift=3.0`, no CFG).
@@ -38,14 +44,13 @@ Existing MiniMax-H3 Tenstorrent ports target multi-card rigs (`2×`–`4×` P150
 | Block 0 | Dense | `0.999909` | `0.999897` | `0.999428` |
 | Block 1 | SVD Low-Rank (64-padded) | `0.999465` | `0.999413` | `0.988077` |
 
-### End-to-end 47-block `13.7B` `bfp8` runs on 1× `p150a` (dense `HiFi2` SDPA)
+### End-to-end 47-block `13.7B` `bfp8` runs on 1× `p150a`
 
-| Clip | Resolution | Steps | Packed `S` | Weight load | Warm s/step | Total denoise |
-|---|---|---:|---:|---:|---:|---:|
-| 3.04 s (`73` frames) | `896×512` | 6 | `10,240` | `38.6 s` | `46.5 s` | `286.5 s` (`4m46s`) |
-| 15.04 s (`362` frames) | `1024×576` | 8 | `63,488` | `14.2 s` | `284.2 s` | `2294.0 s` (`38m14s`) |
-
-*Note: Dense `HiFi2` SDPA scales quadratically with `S`. Integrating sparse FlashAttention-2 (e.g., from `TrevSpacer/tt-minimax-h3-3p150`) is the next optimization target to accelerate long `S > 30k` clips.*
+| Clip | Resolution | Attention | Steps | Packed `S` | Weight load | Warm s/step | Total denoise (warm / cold) |
+|---|---|---|---:|---:|---:|---:|---:|
+| **5.17 s (`124` frames)** | **Native `1344×768`** | **Adaptive-K Sparse (`auto`)** | **6** | **`37,888`** | **`37.0 s`** | **`28.25 s`** | **`169.5 s` (`2m50s`) / `243.7 s` cold JIT** |
+| 3.04 s (`73` frames) | `896×512` | Dense `HiFi2` SDPA | 6 | `10,240` | `38.6 s` | `46.5 s` | `286.5 s` (`4m46s`) |
+| 15.04 s (`362` frames) | `1024×576` | Dense `HiFi2` SDPA | 8 | `63,488` | `14.2 s` | `284.2 s` | `2294.0 s` (`38m14s`) |
 
 ---
 
@@ -80,11 +85,11 @@ python scripts/parity_and_bench.py \
   --model-dir /path/to/fl2va_bf16 \
   --mode parity
 
-# Full 47-block joint video + stereo audio denoising on 1x p150a
+# Full 47-block joint video + stereo audio denoising on 1x p150a (native 1344x768, sparse auto)
 python scripts/parity_and_bench.py \
   --model-dir /path/to/fl2va_bf16 \
-  --mode bench --profile bfp8 --steps 6 \
-  --height 512 --width 896 --frames 73 --seed 42 \
+  --mode bench --profile bfp8 --attn-mode auto --steps 6 \
+  --height 768 --width 1344 --frames 124 --seed 42 \
   --prompt-embeds /path/to/prompt_embeds.pt \
   --out-latents ./outputs/latents_av.pt
 ```
@@ -118,7 +123,7 @@ Full credit goes to the original authors and open-source teams whose models, mat
 
 - **[Video Rebirth](https://github.com/Video-Rebirth/hyperflow-h3-flash)** ([Hugging Face](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash)) — HyperFlow H3 Flash compressed 13.7B/13.9B architecture, 102 SVD low-rank projections, two-time interval conditioning, and distilled 4/6/8-step schedules.
 - **[Tenstorrent](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_dit/pipelines/minimax_h3)** (`tt-metal` / `tt_dit`) — MiniMax-H3 packed-sequence layout, 3D RoPE math, interleaved RoPE channel permutation, and rectified-flow scheduler conventions.
-- **[TrevSpacer](https://github.com/TrevSpacer/tt-minimax-h3-3p150)** ([Hugging Face](https://huggingface.co/TrevSpacer/minimax-h3_p150x3)) — Blackhole P150 `ttnn` optimization patterns, L1/DRAM architecture guidance, and multi-card MiniMax-H3 engineering notes.
+- **[TrevSpacer](https://github.com/TrevSpacer/tt-minimax-h3-3p150)** ([Hugging Face](https://huggingface.co/TrevSpacer/minimax-h3_p150x3)) — Vendored `hyperflow_h3/bh_kernels.py` (from `tt_minimax_h3/h3_bh_kernels.py`, Apache-2.0) providing JIT Blackhole C++ `ttnn.generic_op` Adaptive-K Sparse `HiFi2` FlashAttention-2, on-device RISC-V min-heap routing, dense audio Q-chunk routing, and Blackhole P150 L1/DRAM engineering laws.
 - **[MiniMax](https://huggingface.co/MiniMaxAI/MiniMax-H3)** & **[Comfy-Org](https://huggingface.co/Comfy-Org/MiniMax-H3)** — Base MiniMax-H3 joint audio-video DiT, Video VAE, and 32 kHz Stereo Audio VAE.
 
 See [NOTICE](NOTICE) and [LICENSE](LICENSE) for license and attribution details.

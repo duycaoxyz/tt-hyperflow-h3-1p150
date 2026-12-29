@@ -123,11 +123,13 @@ In addition to the HyperFlow H3 Flash DiT, this repository includes standalone 1
 |---|---|---|---|
 | **Text + Vision Encoder** | `Qwen3-VL-32B` (50L LM + 27L ViT) | `scripts/encode_qwen3vl_p150a.py` | `29.66 GiB` DRAM (`2.97 GiB` free), `(1, 36, 5120)` in **9.90 s** |
 | **Video VAE Decoder** | `MiniMaxH3VideoVAE` (36L ViT, `DP=1`) | `hyperflow_h3/tt_video_vae.py` | 73 frames (`896×512`) decoded in **28.29 s** (`16×16` tiles, `2/5` overlap) |
-| **Diffusion Upscaler** | `SeedVR2-3B` (32L NaDiT, `bfp8`) | `hyperflow_h3/tt_seedvr2.py`, `scripts/upscale_seedvr2_p150a.py` | QKV **0.999943 PCC**, MLP **0.999958 PCC**; 32-blk 2K pass in **34.36 s** |
-| **Voice TTS** | `Qwen3-TTS 1.7B` (`tt-metal` demo) | `scripts/p150a_media.py tts ...` | 6.40 s 24 kHz WAV at **37 ms/frame** (`2.2×` real-time decode) |
+| **Audio VAE Decoder** | `MiniMaxH3AudioVAE` (CPU, 32 kHz) | `scripts/decode_hyperflow_audio.py` | Standalone 32 kHz stereo WAV decode + MP4 mux (zero secondary GPU) |
+| **4K/2K Upscaler** | `SeedVR2-3B` (32L NaDiT, `bfp8`) | `hyperflow_h3/tt_seedvr2.py`, `scripts/upscale_seedvr2_p150a.py` | QKV **0.999943 PCC**, MLP **0.999958 PCC**; verified 2K PNG (`36.06 s` DiT) + `.mp4` video mode |
+| **Voice TTS (Multi-Engine)** | `Ming-3.0-tts-0.5B`, `Qwen3-TTS 1.7B`, `Pokka 1.0`, `Chotu-TTS v0.3` | `hyperflow_h3/tt_ming_tts.py`, `scripts/tts_local.py` | `Ming-3.0` (`1.000000` Q PCC, `50 ms` 24-blk pass on `p150a`), `Qwen3-TTS` (`37 ms/frame`), `Pokka` (`5.9×` RT), `Chotu` (`26.8×` RT) |
 | **Voice STT** | `Whisper Large-v3-Turbo` (`tt-metal` demo) | `scripts/transcribe_whisper_p150a.py` | `load=11.29 s`, `decode=6.98 s` (verified TTS→STT loopback) |
-| **Music / SFX DiT** | `Stable Audio 3 Medium` (24L, `bf16`) | `hyperflow_h3/tt_sa3.py` | QKV **1.000000 PCC**, FF **0.999973 PCC**; 512-tok pass in **2.77 s** |
-| **Image Gen DiT** | `FLUX 3 Image Klein 5.6B` (33L, `bfp8`) | `hyperflow_h3/tt_flux3_local.py` | QKV **0.999947 PCC**, MLP **0.999899 PCC**; 1024-tok pass in **5.61 s** |
+| **Music / SFX** | `Stable Audio 3 Medium` (24L, `bf16`) | `hyperflow_h3/tt_sa3.py`, `scripts/generate_sa3_p150a.py` | QKV **1.000000 PCC**; verified 6 s 44.1 kHz stereo WAV (`18.3 s` DiT, `45.4 s` total) |
+| **Image Gen + I2I** | `FLUX 3 Image Klein 5.6B` (33L, `bfp8`) | `hyperflow_h3/tt_flux3_local.py`, `scripts/generate_flux3_p150a.py` | QKV **0.999947 PCC**; verified 1024×576 PNG (`132` linears in `bfp8`, zero HF login) + multi-ref I2I |
+| **Post, Captions, QA & Storyboard** | `faster-whisper`, `rembg`, `ffmpeg` | `scripts/studio_post.py`, `scripts/studio_pipeline.py` | Word-level `.srt`/`.ass` (`1.89 s`), sidechain ducking (`-16 LUFS`), cutout, 60 fps interp, automated QA (`pass: true`) |
 
 ---
 

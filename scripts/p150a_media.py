@@ -87,12 +87,30 @@ def _resolve_stage_cmd(tokens: list[str]) -> list[str]:
         return [VENV_PY, f"{REPO}/scripts/generate_video.py", *rest]
     if stage == "decode-vae":
         return [VENV_PY, f"{REPO}/scripts/test_video_vae_p150a.py", *rest]
+    if stage == "decode-audio":
+        return [VENV_PY, f"{REPO}/scripts/decode_hyperflow_audio.py", *rest]
     if stage == "upscale4k":
         return [VENV_PY, f"{REPO}/scripts/upscale_seedvr2_p150a.py", *rest]
     if stage == "tts":
         return [VENV_PY, "-m", "models.demos.audio.qwen3_tts.demo.demo", *rest]
+    if stage == "tts-local":
+        return [VENV_PY, f"{REPO}/scripts/tts_local.py", *rest]
     if stage == "stt":
         return [VENV_PY, f"{REPO}/scripts/transcribe_whisper_p150a.py", *rest]
+    if stage == "sa3":
+        return [VENV_PY, f"{REPO}/scripts/generate_sa3_p150a.py", *rest]
+    if stage == "flux3":
+        return [VENV_PY, f"{REPO}/scripts/generate_flux3_p150a.py", *rest]
+    if stage == "post":
+        return [VENV_PY, f"{REPO}/scripts/studio_post.py", *rest]
+    if stage == "studio":
+        return [VENV_PY, f"{REPO}/scripts/studio_pipeline.py", *rest]
+    if stage == "ming3-bench":
+        return [
+            VENV_PY,
+            "-c",
+            "import json; from hyperflow_h3.tt_ming_tts import benchmark_ming3_p150a; print(json.dumps(benchmark_ming3_p150a()))",
+        ]
     if stage == "music-bench":
         return [
             VENV_PY,

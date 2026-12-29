@@ -45,9 +45,9 @@ def _div_pad(x: torch.Tensor, mult: int = 16) -> tuple[torch.Tensor, int, int]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="1x p150a SeedVR2-3B 4K diffusion upscaler")
-    ap.add_argument("--input", required=True, help="Input image (.png/.jpg)")
-    ap.add_argument("--output", required=True, help="Output upscaled image (.png)")
+    ap = argparse.ArgumentParser(description="1x p150a SeedVR2-3B 4K/2K diffusion upscaler (image or video)")
+    ap.add_argument("--input", required=True, help="Input image (.png/.jpg) or video (.mp4)")
+    ap.add_argument("--output", required=True, help="Output upscaled image (.png) or video (.mp4)")
     ap.add_argument("--width", type=int, default=3840)
     ap.add_argument("--height", type=int, default=2160)
     ap.add_argument("--seed", type=int, default=42)
@@ -55,6 +55,46 @@ def main() -> int:
     ap.add_argument("--dit-ckpt", default="/root/t7/comfyui/models/diffusion_models/seedvr2_3b_fp16.safetensors")
     ap.add_argument("--vae-ckpt", default="/root/t7/comfyui/models/vae/seedvr2_ema_vae_fp16.safetensors")
     args = ap.parse_args()
+
+    # Video mode: extract frames -> upscale each frame with resident 32-blk p150a DiT -> re-mux with original audio
+    if Path(args.input).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm"}:
+        import shutil, subprocess, tempfile
+        tmp = Path(tempfile.mkdtemp(prefix="seedvr2_vid_"))
+        try:
+            in_dir, out_dir = tmp / "in", tmp / "out"
+            in_dir.mkdir(); out_dir.mkdir()
+            fps_str = subprocess.check_output(
+                ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", args.input]
+            ).decode().strip() or "24"
+            subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", args.input, str(in_dir / "f_%05d.png")], check=True)
+            frames = sorted(in_dir.glob("f_*.png"))
+            print(f"[seedvr2-p150a] Video mode: {len(frames)} frames @ {fps_str} fps -> {args.width}x{args.height}", flush=True)
+            for idx, fp in enumerate(frames):
+                sub_args = argparse.Namespace(**vars(args))
+                sub_args.input = str(fp)
+                sub_args.output = str(out_dir / fp.name)
+                _upscale_single_frame(sub_args)
+                if (idx + 1) % 5 == 0 or idx + 1 == len(frames):
+                    print(f"[seedvr2-p150a] upscaled {idx+1}/{len(frames)} frames", flush=True)
+            Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-framerate", fps_str, "-i", str(out_dir / "f_%05d.png"),
+                    "-i", args.input, "-map", "0:v:0", "-map", "1:a:0?",
+                    "-c:v", "libx264", "-crf", "16", "-preset", "medium", "-pix_fmt", "yuv420p",
+                    "-c:a", "copy", "-movflags", "+faststart", args.output,
+                ],
+                check=True,
+            )
+            print(f"[seedvr2-p150a] Saved upscaled video with audio pass-through -> {args.output}", flush=True)
+            return 0
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    return _upscale_single_frame(args)
+
+
+def _upscale_single_frame(args: argparse.Namespace) -> int:
 
     t_all = time.perf_counter()
     # 1. Load & resize input image to target resolution (bicubic)

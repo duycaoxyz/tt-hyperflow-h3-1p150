@@ -115,6 +115,20 @@ python scripts/comfy_av_helper.py decode \
   --out ./outputs/clip.mp4 --fps 24
 ```
 
+### Full 1× `p150a` single-card media stack (zero secondary GPU required)
+
+In addition to the HyperFlow H3 Flash DiT, this repository includes standalone 1× Blackhole `p150a` modules and a unified stage runner (`scripts/p150a_media.py`) covering the full media stack with automatic `llm-card-b` idle-wait, pause, and restore:
+
+| Stage | Model | Module / Script | Verified 1× `p150a` Silicon Result |
+|---|---|---|---|
+| **Text + Vision Encoder** | `Qwen3-VL-32B` (50L LM + 27L ViT) | `scripts/encode_qwen3vl_p150a.py` | `29.66 GiB` DRAM (`2.97 GiB` free), `(1, 36, 5120)` in **9.90 s** |
+| **Video VAE Decoder** | `MiniMaxH3VideoVAE` (36L ViT, `DP=1`) | `hyperflow_h3/tt_video_vae.py` | 73 frames (`896×512`) decoded in **28.29 s** (`16×16` tiles, `2/5` overlap) |
+| **Diffusion Upscaler** | `SeedVR2-3B` (32L NaDiT, `bfp8`) | `hyperflow_h3/tt_seedvr2.py`, `scripts/upscale_seedvr2_p150a.py` | QKV **0.999943 PCC**, MLP **0.999958 PCC**; 32-blk 2K pass in **34.36 s** |
+| **Voice TTS** | `Qwen3-TTS 1.7B` (`tt-metal` demo) | `scripts/p150a_media.py tts ...` | 6.40 s 24 kHz WAV at **37 ms/frame** (`2.2×` real-time decode) |
+| **Voice STT** | `Whisper Large-v3-Turbo` (`tt-metal` demo) | `scripts/transcribe_whisper_p150a.py` | `load=11.29 s`, `decode=6.98 s` (verified TTS→STT loopback) |
+| **Music / SFX DiT** | `Stable Audio 3 Medium` (24L, `bf16`) | `hyperflow_h3/tt_sa3.py` | QKV **1.000000 PCC**, FF **0.999973 PCC**; 512-tok pass in **2.77 s** |
+| **Image Gen DiT** | `FLUX 3 Image Klein 5.6B` (33L, `bfp8`) | `hyperflow_h3/tt_flux3_local.py` | QKV **0.999947 PCC**, MLP **0.999899 PCC**; 1024-tok pass in **5.61 s** |
+
 ---
 
 ## Credits & Acknowledgements
@@ -122,8 +136,9 @@ python scripts/comfy_av_helper.py decode \
 Full credit goes to the original authors and open-source teams whose models, math, and Blackhole engineering made this single-card port possible:
 
 - **[Video Rebirth](https://github.com/Video-Rebirth/hyperflow-h3-flash)** ([Hugging Face](https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash)) — HyperFlow H3 Flash compressed 13.7B/13.9B architecture, 102 SVD low-rank projections, two-time interval conditioning, and distilled 4/6/8-step schedules.
-- **[Tenstorrent](https://github.com/tenstorrent/tt-metal/tree/main/models/tt_dit/pipelines/minimax_h3)** (`tt-metal` / `tt_dit`) — MiniMax-H3 packed-sequence layout, 3D RoPE math, interleaved RoPE channel permutation, and rectified-flow scheduler conventions.
-- **[TrevSpacer](https://github.com/TrevSpacer/tt-minimax-h3-3p150)** ([Hugging Face](https://huggingface.co/TrevSpacer/minimax-h3_p150x3)) — Vendored `hyperflow_h3/bh_kernels.py` (from `tt_minimax_h3/h3_bh_kernels.py`, Apache-2.0) providing JIT Blackhole C++ `ttnn.generic_op` Adaptive-K Sparse `HiFi2` FlashAttention-2, on-device RISC-V min-heap routing, dense audio Q-chunk routing, and Blackhole P150 L1/DRAM engineering laws.
+- **[Tenstorrent](https://github.com/tenstorrent/tt-metal)** (`tt-metal` / `tt_dit` / `models/demos/audio`) — MiniMax-H3 packed-sequence layout, 3D RoPE math, interleaved RoPE channel permutation, rectified-flow scheduler conventions, and upstream `Qwen3-TTS` & `Whisper` TTNN audio demos.
+- **[TrevSpacer](https://github.com/TrevSpacer/tt-minimax-h3-3p150)** ([Hugging Face](https://huggingface.co/TrevSpacer/minimax-h3_p150x3), [tt-flux3-1p150](https://github.com/TrevSpacer/tt-flux3-1p150)) — Vendored `hyperflow_h3/bh_kernels.py` (from `tt_minimax_h3/h3_bh_kernels.py`, Apache-2.0) providing JIT Blackhole C++ `ttnn.generic_op` Adaptive-K Sparse `HiFi2` FlashAttention-2, on-device RISC-V min-heap routing, `OnCardMiniMaxQwen3VL` on-card Qwen3-VL-32B encoder, and Blackhole P150 L1/DRAM engineering laws.
 - **[MiniMax](https://huggingface.co/MiniMaxAI/MiniMax-H3)** & **[Comfy-Org](https://huggingface.co/Comfy-Org/MiniMax-H3)** — Base MiniMax-H3 joint audio-video DiT, Video VAE, and 32 kHz Stereo Audio VAE.
+- **ByteDance (`SeedVR2-3B`)**, **Stability AI (`Stable Audio 3 Medium`)**, **Black Forest Labs (`FLUX 3 Image Klein`)**, **Alibaba / Qwen (`Qwen3-VL`, `Qwen3-TTS`)**, and **OpenAI (`Whisper Large-v3-Turbo`)** — Upstream open-weight model architectures supported by the 1× `p150a` modules.
 
 See [NOTICE](NOTICE) and [LICENSE](LICENSE) for license and attribution details.

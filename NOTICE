@@ -34,6 +34,12 @@ specifications of the following upstream authors and projects:
    - Contributions used: Base MiniMax-H3 joint video + 32 kHz stereo audio DiT
      and VAE architectures.
 
+5. Upstream single-card media stack models & runtimes
+   - Tenstorrent tt-metal audio demos (Qwen3-TTS, Whisper): https://github.com/tenstorrent/tt-metal (Apache-2.0)
+   - TrevSpacer tt-flux3-1p150: https://github.com/TrevSpacer/tt-flux3-1p150 (Apache-2.0)
+   - ByteDance SeedVR2-3B, Stability AI Stable Audio 3 Medium, Black Forest Labs
+     FLUX 3 Image Klein, Alibaba/Qwen (Qwen3-VL-32B, Qwen3-TTS), OpenAI Whisper.
+
 Model weights are NOT redistributed in this repository. Users must download
 weights directly from their upstream Hugging Face repositories and comply with
 each upstream model's license terms.
